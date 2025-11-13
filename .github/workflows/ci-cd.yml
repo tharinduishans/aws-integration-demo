@@ -1,0 +1,76 @@
+name: CI-CD
+
+on:
+  push:
+    branches: [ main ]
+
+# Set environment variables for the whole workflow
+env:
+  AWS_REGION: us-east-1
+  # Get this from the ECR_REPO secret in GitHub
+  ECR_REPO_NAME: ${{ secrets.ECR_REPO }} 
+
+# Add OIDC permissions
+permissions:
+  id-token: write   # Required for OIDC
+  contents: read    # Required for checkout
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 1. Configure AWS credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }} # Set in GH repo secrets
+          aws-region: ${{ env.AWS_REGION }}
+
+      # 2. Login to Amazon ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 3. Build, tag, and push image to ECR
+      # This step uses the output from 'login-ecr' to get the full repo URL
+      - name: Build, tag, and push image
+        id: build-image
+        env:
+          # Get the full ECR repository URI from the login step
+          ECR_REPOSITORY_URI: ${{ steps.login-ecr.outputs.repository_uri }}
+        run: |
+          docker build -t $ECR_REPOSITORY_URI:latest ./app
+          docker push $ECR_REPOSITORY_URI:latest
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 1. Configure AWS credentials using OIDC (again for this job)
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # 2. Setup Terraform
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      # 3. Run Terraform
+      - name: Terraform Init and Apply
+        run: |
+          cd terraform
+          terraform init
+          terraform apply -auto-approve -var="db_password=${{ secrets.DB_PASSWORD }}" -var="use_rds=true"
